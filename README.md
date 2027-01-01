@@ -69,7 +69,11 @@ never overwrites your blocklist or settings.
 ## Settings
 
 Run `focus config`, or pick **Edit settings…** in the menu bar. Changes apply
-within 30 seconds, with no reinstall.
+within 30 seconds, with no reinstall. The menu bar uses the terminal app chosen
+in SwiftBar's own Preferences.
+
+To change only the schedule, use `focus schedule Mon-Fri 9-18` or the **Blocklist
+Schedule** command in Raycast.
 
 | Setting | Default | What it does |
 |---|---|---|
@@ -98,7 +102,7 @@ How the schedule behaves:
 
 ## Raycast (optional)
 
-Four script commands for toggling from the keyboard. Run `./install.sh` first;
+Five script commands for using focus from the keyboard. Run `./install.sh` first;
 they use the same CLI and sudoers rule as the menu bar.
 
 1. Open Raycast Settings (`⌘,`) → **Script Commands**. In older versions of
@@ -113,6 +117,7 @@ they use the same CLI and sudoers rule as the menu bar.
 | Blocklist Off | Unblock and cancel any pending re-block |
 | Blocklist Break | Unblock for some minutes (`default_break` if left blank), then re-block |
 | Blocklist Status | Shows the current state inline, refreshed every minute |
+| Blocklist Schedule | Change the schedule: `Mon-Fri 9-18`, several with a comma between them, or `none`. Leave it blank to see the current one |
 
 They are named "Blocklist" so they don't get mixed up with Raycast's own Focus
 feature, which is separate and doesn't use this blocklist.
@@ -133,6 +138,7 @@ focus list          # show the blocklist
 focus add <domain>  # add domain(s); a bare domain also gets its www. variant
 focus remove <d>    # remove domain(s)
 focus edit          # open the blocklist in $EDITOR
+focus schedule      # show the schedule; add one to set it, like Mon-Fri 9-18, or none
 focus config        # open the settings in $EDITOR
 ```
 
