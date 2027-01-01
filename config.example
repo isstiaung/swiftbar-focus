@@ -1,0 +1,20 @@
+# focus settings — edit, save, done. Changes apply within 30 seconds.
+# Check for mistakes with: focus status
+
+# When blocking turns on by itself. To use it, remove the # from the line below
+# and set your hours; repeat the line for more windows. Days: Mon-Fri, or
+# Mon,Wed,Sat, or Daily. Times are 24-hour; an end before the start runs past
+# midnight (Sun-Thu 22:00-06:00).
+# schedule = Mon-Fri 09:00-18:00
+
+# When a window ends: off = unblock, keep = stay blocked until you turn it off.
+schedule_end = off
+
+# Break lengths offered in the menu bar, in minutes.
+breaks = 5 20 60
+
+# Break length used by Raycast when you leave the minutes blank.
+default_break = 20
+
+# Show the minutes left next to the menu bar icon during a break: yes or no.
+countdown = yes

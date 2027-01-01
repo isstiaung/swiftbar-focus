@@ -1,0 +1,432 @@
+#!/bin/bash
+# focus — toggle a distraction blocklist in /etc/hosts
+#
+#   focus on            block everything in the blocklist
+#   focus off           unblock
+#   focus off 25m       unblock for 25 minutes, then auto re-block
+#   focus status        show current state, schedule and any settings problems
+#   focus list          show the blocklist
+#   focus add <domain>  add domain(s) to the blocklist (re-applies if on)
+#   focus remove <d>    remove domain(s) from the blocklist
+#   focus edit          open the blocklist in $EDITOR
+#   focus config        open the settings (schedule, break lengths) in $EDITOR
+#
+# Blocklist: ~/.config/focus/blocklist    Settings: ~/.config/focus/config
+# /etc/hosts is only ever touched between the two marker lines below, so your
+# other entries are safe.
+#
+# Internal: 'focus tick' is run as root by launchd to end breaks and follow the
+# schedule; 'focus state' is key=value output for the menu bar and Raycast.
+
+set -euo pipefail
+umask 022
+
+# Run privileged steps directly when already root (menubar/sudo/launchd), else
+# escalate. As root, ignore the caller's PATH and the FOCUS_* overrides (they are
+# for the tests), so a caller can't substitute commands or files.
+if [ "$EUID" -eq 0 ]; then
+  AS_ROOT=1
+  unset FOCUS_BLOCKLIST FOCUS_CONFIG FOCUS_STATE FOCUS_HOSTS FOCUS_NOW
+  export PATH="/usr/bin:/bin:/usr/sbin:/sbin"
+else
+  AS_ROOT=0
+fi
+priv() { if [ "$AS_ROOT" -eq 1 ]; then "$@"; else sudo "$@"; fi; }
+
+# install.sh fills these in, so the script behaves identically when run as root
+OWNER="@OWNER@"
+BLOCKLIST="${FOCUS_BLOCKLIST:-@HOME@/.config/focus/blocklist}"
+CONFIG="${FOCUS_CONFIG:-@HOME@/.config/focus/config}"
+STATE="${FOCUS_STATE:-/var/db/focus}"   # root-owned: break_until, schedule_last
+HOSTS="${FOCUS_HOSTS:-/etc/hosts}"
+LABEL="io.github.isstiaung.focus"
+NOW="${FOCUS_NOW:-$(date +%s)}"
+BEGIN="# >>> focus blocklist (managed by 'focus' — do not edit by hand) >>>"
+END="# <<< focus blocklist <<<"
+
+die() { echo "focus: $*" >&2; exit 1; }
+
+# The blocklist and settings belong to the user, so root reads them with the
+# user's permissions. Otherwise a link to a root-only file would leak its words
+# into /etc/hosts, which everyone can read.
+read_user() {
+  if [ "$AS_ROOT" -eq 1 ]; then sudo -n -u "$OWNER" /bin/cat "$1" 2>/dev/null
+  else cat "$1" 2>/dev/null; fi
+}
+
+# ---------------------------------------------------------------- settings --
+# Written by the user but acted on by root, so the settings are parsed line by
+# line and never sourced.
+
+CONFIG_ERRORS=""
+config_error() { CONFIG_ERRORS="${CONFIG_ERRORS:+$CONFIG_ERRORS; }line $1: $2"; }
+
+squeeze() { set -f; set -- $1; echo "$*"; }   # trim, collapse whitespace
+
+is_minutes() {
+  case "$1" in ''|*[!0-9]*|?????*) return 1 ;; esac
+  [ "$((10#$1))" -ge 1 ] && [ "$((10#$1))" -le 1440 ]
+}
+
+day_num() {
+  case "$1" in
+    mon) echo 1 ;; tue) echo 2 ;; wed) echo 3 ;; thu) echo 4 ;;
+    fri) echo 5 ;; sat) echo 6 ;; sun) echo 7 ;; *) return 1 ;;
+  esac
+}
+
+parse_days() {  # "Mon-Fri", "Mon,Wed,Sat-Sun", "Daily" -> "12345"
+  local part a b out="" spec
+  spec="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+  if [ "$spec" = daily ]; then echo 1234567; return; fi
+  case "$spec" in ''|,*|*,|*,,*) return 1 ;; esac
+  for part in $(printf '%s' "$spec" | tr ',' ' '); do
+    a="$(day_num "${part%%-*}")" || return 1
+    b="$(day_num "${part#*-}")" || return 1
+    while :; do
+      out="$out$a"
+      [ "$a" -ne "$b" ] || break
+      a=$((a % 7 + 1))
+    done
+  done
+  echo "$out"
+}
+
+parse_time() {  # "9", "09:00", "24:00" -> minutes since midnight
+  local h="${1%%:*}" m=0
+  case "$1" in *:*) m="${1#*:}"; [ "${#m}" -eq 2 ] || return 1 ;; esac
+  case "$h" in ''|*[!0-9]*|???*) return 1 ;; esac
+  case "$m" in *[!0-9]*) return 1 ;; esac
+  h=$((10#$h)); m=$((10#$m))
+  [ "$m" -le 59 ] && [ $((h * 60 + m)) -le 1440 ] || return 1
+  echo $((h * 60 + m))
+}
+
+parse_schedule() {  # "Mon-Fri 09:00-18:00" -> "12345 540 1080"
+  local days start end
+  set -f; set -- $1; set +f
+  [ $# -eq 2 ] || return 1
+  case "$2" in *-*) ;; *) return 1 ;; esac
+  days="$(parse_days "$1")" || return 1
+  start="$(parse_time "${2%%-*}")" || return 1
+  end="$(parse_time "${2#*-}")" || return 1
+  [ "$start" -ne "$end" ] && [ "$start" -lt 1440 ] || return 1
+  echo "$days $start $end"
+}
+
+load_config() {
+  SCHEDULES=""        # one "days start end" per line
+  SCHEDULE_TEXT=""    # the same, as written
+  SCHEDULE_END="off"
+  BREAKS="5 20 60"
+  DEFAULT_BREAK="20"
+  COUNTDOWN="yes"
+  local text n=0 line key val parsed b ok
+  text="$(read_user "$CONFIG")" || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$((n + 1))
+    line="$(squeeze "${line%%#*}")"
+    [ -n "$line" ] || continue
+    case "$line" in *=*) ;; *) config_error "$n" "expected 'name = value'"; continue ;; esac
+    key="$(squeeze "${line%%=*}")"
+    val="$(squeeze "${line#*=}")"
+    case "$key" in
+      schedule)
+        if parsed="$(parse_schedule "$val")"; then
+          SCHEDULES="$SCHEDULES$parsed"$'\n'
+          SCHEDULE_TEXT="${SCHEDULE_TEXT:+$SCHEDULE_TEXT, }$val"
+        else
+          config_error "$n" "schedule should look like 'Mon-Fri 09:00-18:00'"
+        fi ;;
+      schedule_end)
+        case "$val" in off|keep) SCHEDULE_END="$val" ;;
+          *) config_error "$n" "schedule_end should be off or keep" ;; esac ;;
+      breaks)
+        ok=1; [ -n "$val" ] || ok=0
+        for b in $(set -f; echo $val); do is_minutes "$b" || ok=0; done
+        if [ "$ok" -eq 1 ]; then BREAKS="$val"
+        else config_error "$n" "breaks should be minutes, like 5 20 60"; fi ;;
+      default_break)
+        if is_minutes "$val"; then DEFAULT_BREAK="$val"
+        else config_error "$n" "default_break should be minutes, from 1 to 1440"; fi ;;
+      countdown)
+        case "$val" in yes|no) COUNTDOWN="$val" ;;
+          *) config_error "$n" "countdown should be yes or no" ;; esac ;;
+      *) config_error "$n" "unknown setting" ;;
+    esac
+  done <<<"$text"
+}
+
+# Which schedule window are we in? Prints "in:<start date>:<start minute>", or
+# "out". An end before the start means the window runs past midnight.
+current_window() {
+  local dow hh mm today yesterday mins days start end prev
+  read -r dow hh mm today <<<"$(date -r "$NOW" '+%u %H %M %Y-%m-%d')"
+  yesterday="$(date -v-1d -r "$NOW" '+%Y-%m-%d')"
+  mins=$((10#$hh * 60 + 10#$mm))
+  prev=$(((dow + 5) % 7 + 1))
+  while read -r days start end; do
+    [ -n "$days" ] || continue
+    if [[ $days == *$dow* ]] && [ "$mins" -ge "$start" ] &&
+       { [ "$mins" -lt "$end" ] || [ "$end" -lt "$start" ]; }; then
+      echo "in:$today:$start"; return
+    fi
+    if [ "$end" -lt "$start" ] && [[ $days == *$prev* ]] && [ "$mins" -lt "$end" ]; then
+      echo "in:$yesterday:$start"; return
+    fi
+  done <<<"$SCHEDULES"
+  echo out
+}
+
+# ------------------------------------------------------------------- hosts --
+
+# Keeps plain hostnames only, and never the names the Mac itself relies on.
+only_sites() {
+  awk '{ d = tolower($1) }
+    d !~ /^[a-z0-9][a-z0-9._-]*$/ { next }
+    d ~ /^(localhost|broadcasthost|ip6-.*)$/ || d ~ /^localhost\./ || d ~ /\.localhost$/ { next }
+    { print $1 }'
+}
+domains() { read_user "$BLOCKLIST" | only_sites; }
+count() { domains | wc -l | tr -d ' '; }
+
+# The hosts file holds either no focus block, or exactly one complete one.
+# Anything else means it was edited by hand, and guessing could lose entries.
+markers_ok() {
+  awk -v begin="$BEGIN" -v end="$END" '
+    $0 == begin { if (b || e) bad = 1; b++ }
+    $0 == end   { if (!b || e) bad = 1; e++ }
+    END { exit (bad || b != e) ? 1 : 0 }
+  ' "$HOSTS"
+}
+need_markers() {
+  markers_ok || die "the '# >>> focus' and '# <<< focus' lines in $HOSTS don't match up, so nothing was changed. Delete the leftover focus lines by hand, then try again"
+}
+
+# stdin -> stdout: drop the managed block and nothing else
+strip() {
+  awk -v begin="$BEGIN" -v end="$END" '
+    $0 == begin { inblk=1; next }
+    $0 == end   { inblk=0; next }
+    !inblk      { print }
+  '
+}
+
+write_hosts() {  # $1 = new content; swapped in with a rename, never half-written
+  [ -n "$1" ] || die "refusing to write an empty $HOSTS"
+  priv cp "$HOSTS" "$HOSTS.focus.bak"
+  printf '%s\n' "$1" | priv tee "$HOSTS.focus.tmp" >/dev/null
+  priv chmod 644 "$HOSTS.focus.tmp"
+  priv mv -f "$HOSTS.focus.tmp" "$HOSTS"
+  priv dscacheutil -flushcache
+  priv killall -HUP mDNSResponder 2>/dev/null || true
+}
+
+is_on() { grep -qxF "$BEGIN" "$HOSTS"; }
+
+apply_block() {
+  local list rest lines
+  need_markers
+  list="$(domains)" || die "can't read the blocklist at $BLOCKLIST"
+  rest="$(strip <"$HOSTS")" || die "can't read $HOSTS"
+  lines="$(printf '%s\n' "$list" | awk 'NF { print "0.0.0.0 " $1; print ":: " $1 }')"
+  write_hosts "$rest"$'\n'"$BEGIN"$'\n'"${lines:+$lines$'\n'}$END"
+}
+
+block() { apply_block; clear_state break_until; }
+
+unblock() {
+  local rest
+  need_markers
+  if is_on; then
+    rest="$(strip <"$HOSTS")" || die "can't read $HOSTS"
+    write_hosts "$rest"
+  fi
+}
+
+reapply_if_on() {
+  if is_on; then
+    apply_block
+    echo "focus: re-applied ($(count) domains blocked)"
+  fi
+}
+
+# ------------------------------------------------------------ breaks, state --
+
+get_state()   { cat "$STATE/$1" 2>/dev/null || true; }
+set_state()   { priv mkdir -p "$STATE"; printf '%s\n' "$2" | priv tee "$STATE/$1" >/dev/null; }
+clear_state() { if [ -e "$STATE/$1" ]; then priv rm -f "$STATE/$1"; fi; }
+
+break_left() {  # seconds until the break ends (0 = due now); fails if no break
+  local until
+  until="$(get_state break_until)"
+  case "$until" in ''|*[!0-9]*) return 1 ;; esac
+  if [ "$until" -gt "$NOW" ]; then echo $((until - NOW)); else echo 0; fi
+}
+
+human_left() {  # 30 -> "<1m", 700 -> "12m", 3900 -> "1h 05m"
+  local m=$((($1 + 59) / 60))
+  if [ "$1" -lt 60 ]; then echo "<1m"
+  elif [ "$m" -lt 60 ]; then echo "${m}m"
+  else printf '%dh %02dm\n' $((m / 60)) $((m % 60)); fi
+}
+
+parse_secs() {  # "25" (minutes), "25m", "2h", "90s"
+  local n="$1" unit=60
+  case "$1" in
+    *h) n="${1%h}"; unit=3600 ;;
+    *m) n="${1%m}" ;;
+    *s) n="${1%s}"; unit=1 ;;
+  esac
+  case "$n" in ''|*[!0-9]*|??????*) die "bad duration: $1" ;; esac
+  [ "$((10#$n))" -gt 0 ] || die "bad duration: $1"
+  echo $((10#$n * unit))
+}
+
+service_loaded() { launchctl print "system/$LABEL" >/dev/null 2>&1; }
+
+log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*"; }
+
+# Acts only when something changes: a schedule window starts or ends, or a
+# break is over. So a manual on/off holds until the next scheduled change, and
+# changes missed while the Mac was asleep or off are caught up on.
+tick() {
+  local cur last left
+  if ! markers_ok; then   # can't act safely; say so once, not every 30 seconds
+    if [ ! -e "$STATE/hosts_damaged" ]; then
+      log "focus lines in $HOSTS don't match up: waiting for them to be fixed"
+      set_state hosts_damaged 1
+    fi
+    return 0
+  fi
+  clear_state hosts_damaged
+  if [ -n "$SCHEDULES" ]; then
+    cur="$(current_window)"
+    last="$(get_state schedule_last)"
+    if [ "$cur" != "$last" ]; then
+      if [ "$cur" != out ]; then
+        # a break already running is left to finish; it re-blocks by itself
+        if ! break_left >/dev/null; then block; log "schedule: on"; fi
+      elif [ -n "$last" ] && [ "$SCHEDULE_END" = off ]; then
+        unblock; clear_state break_until; log "schedule: off"
+      fi
+      set_state schedule_last "$cur"
+    fi
+  else
+    clear_state schedule_last
+  fi
+  if left="$(break_left)" && [ "$left" -eq 0 ]; then
+    block; log "break over: on"
+  fi
+}
+
+# ---------------------------------------------------------------- commands --
+
+cmd="${1:-status}"
+case "$cmd" in
+  add|remove) ;;
+  off) [ $# -le 2 ] || die "usage: focus off [duration]" ;;
+  *) [ $# -le 1 ] || die "'focus $cmd' takes no arguments" ;;
+esac
+
+[ "$AS_ROOT" -eq 1 ] || [ -f "$BLOCKLIST" ] || die "blocklist not found at $BLOCKLIST"
+load_config
+
+case "$cmd" in
+  on)
+    block
+    echo "focus: ON — $(count) domains blocked"
+    ;;
+
+  off)
+    if [ -n "${2:-}" ]; then
+      secs="$(parse_secs "$2")"
+      need_markers
+      service_loaded || die "the background service isn't running, so a break would never end. Re-run install.sh"
+      set_state break_until "$((NOW + secs))"
+      unblock
+      echo "focus: OFF — will re-block in $(human_left "$secs")"
+    else
+      unblock
+      clear_state break_until
+      echo "focus: OFF"
+    fi
+    ;;
+
+  status)
+    if is_on; then echo "focus: ON — $(count) domains blocked"; else echo "focus: OFF"; fi
+    if left="$(break_left)"; then echo "focus: on a break, re-blocks in $(human_left "$left")"; fi
+    if [ -n "$SCHEDULE_TEXT" ]; then echo "focus: schedule $SCHEDULE_TEXT"; fi
+    if ! service_loaded; then echo "focus: background service not running (re-run install.sh)"; fi
+    if ! markers_ok; then echo "focus: the focus lines in $HOSTS don't match up, fix them by hand"; fi
+    if [ -n "$CONFIG_ERRORS" ]; then echo "focus: settings problem, $CONFIG_ERRORS"; fi
+    ;;
+
+  state)
+    if is_on; then echo "on=1"; else echo "on=0"; fi
+    echo "domains=$(count)"
+    if left="$(break_left)"; then echo "break_left=$(human_left "$left")"; else echo "break_left="; fi
+    echo "breaks=$BREAKS"
+    echo "default_break=$DEFAULT_BREAK"
+    echo "countdown=$COUNTDOWN"
+    echo "schedule=$SCHEDULE_TEXT"
+    if service_loaded; then echo "service=1"; else echo "service=0"; fi
+    if markers_ok; then echo "hosts_ok=1"; else echo "hosts_ok=0"; fi
+    echo "config_errors=$CONFIG_ERRORS"
+    ;;
+
+  tick)
+    tick
+    ;;
+
+  list)
+    domains
+    ;;
+
+  add)
+    shift; [ $# -gt 0 ] || die "usage: focus add <domain> [domain...]"
+    for d in "$@"; do
+      [ "$(printf '%s\n' "$d" | only_sites)" = "$d" ] || die "can't block '$d': use a site name like reddit.com"
+    done
+    [ -z "$(tail -c1 "$BLOCKLIST")" ] || echo >>"$BLOCKLIST"   # finish an unfinished last line
+    for d in "$@"; do
+      grep -qxF "$d" "$BLOCKLIST" || echo "$d" >>"$BLOCKLIST"
+      # for bare two-label domains, block the www. variant too
+      if [ "$(echo "$d" | awk -F. '{print NF}')" -eq 2 ]; then
+        grep -qxF "www.$d" "$BLOCKLIST" || echo "www.$d" >>"$BLOCKLIST"
+      fi
+    done
+    reapply_if_on
+    ;;
+
+  remove)
+    shift; [ $# -gt 0 ] || die "usage: focus remove <domain> [domain...]"
+    tmp="$(mktemp)"
+    grep_args=()
+    for d in "$@"; do grep_args+=(-e "$d"); done
+    grep -vxF "${grep_args[@]}" "$BLOCKLIST" >"$tmp" || true
+    mv "$tmp" "$BLOCKLIST"
+    reapply_if_on
+    ;;
+
+  edit)
+    "${EDITOR:-nano}" "$BLOCKLIST"
+    reapply_if_on
+    ;;
+
+  config)
+    "${EDITOR:-nano}" "$CONFIG"
+    CONFIG_ERRORS=""
+    load_config
+    [ -z "$CONFIG_ERRORS" ] || die "settings problem, $CONFIG_ERRORS"
+    echo "focus: settings OK${SCHEDULE_TEXT:+ — schedule $SCHEDULE_TEXT}"
+    ;;
+
+  help|-h|--help)
+    sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
+    ;;
+
+  *)
+    die "unknown command: $cmd (try 'focus help')"
+    ;;
+esac

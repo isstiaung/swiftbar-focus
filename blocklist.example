@@ -1,0 +1,23 @@
+# focus blocklist — one domain per line, # comments and blank lines are fine
+# Subdomains aren't included automatically, so list each one you want blocked.
+
+facebook.com
+www.facebook.com
+
+instagram.com
+www.instagram.com
+
+reddit.com
+www.reddit.com
+old.reddit.com
+
+tiktok.com
+www.tiktok.com
+
+x.com
+www.x.com
+twitter.com
+
+youtube.com
+www.youtube.com
+m.youtube.com

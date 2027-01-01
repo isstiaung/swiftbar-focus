@@ -1,0 +1,66 @@
+# Runs the tests, then a real install and uninstall on a throwaway Mac.
+name: Test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new push to the same branch or pull request replaces the run in progress.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      # Actions are pinned to a commit, because a tag can be moved.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Syntax
+        run: |
+          for f in focus *.sh swiftbar/*.sh raycast/*.sh tests/*.sh; do /bin/bash -n "$f"; done
+          plutil -lint launchd/*.plist
+      - name: Tests
+        run: ./tests/run.sh
+
+  install:
+    name: install
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install
+        run: |
+          cp /etc/hosts "$RUNNER_TEMP/hosts"
+          ./install.sh
+      - name: Block, take a break, and let the service re-block
+        run: |
+          focus=/Library/PrivilegedHelperTools/focus
+          sudo -n "$focus" on
+          grep -qx '0.0.0.0 youtube.com' /etc/hosts
+          sudo -n "$focus" off 5s
+          if grep -q youtube.com /etc/hosts; then echo "the break did not unblock"; exit 1; fi
+          for _ in $(seq 60); do
+            if grep -qx '0.0.0.0 youtube.com' /etc/hosts; then exit 0; fi
+            sleep 1
+          done
+          echo "the service never re-blocked"; cat /var/log/focus.log; exit 1
+      - name: Uninstall leaves nothing behind
+        run: |
+          ./uninstall.sh --all
+          diff "$RUNNER_TEMP/hosts" /etc/hosts
+          for f in /Library/PrivilegedHelperTools/focus /usr/local/bin/focus /etc/sudoers.d/focus /var/db/focus \
+                   /Library/LaunchDaemons/io.github.isstiaung.focus.plist "$HOME/.config/focus"; do
+            if sudo test -e "$f"; then echo "left behind: $f"; exit 1; fi
+          done
