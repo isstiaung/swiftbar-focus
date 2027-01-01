@@ -5,6 +5,14 @@ into `/etc/hosts`, and puts a toggle in the menu bar through
 [SwiftBar](https://github.com/swiftbar/SwiftBar). It can follow a schedule, and
 timed breaks end by themselves.
 
+https://github.com/user-attachments/assets/88496f67-c465-4abb-8f7d-0d4f8368ea6a
+
+A 36-second video with no sound: a blocked site, turning the block on, a break
+that counts down and ends by itself, the schedule, adding a site, and the
+Raycast commands. The sites in it are sample data.
+
+The menu bar icon shows the state:
+
 - 🔒 blocking is on
 - 🔓 blocking is off
 - `⏳ 12m` on a timed break; blocking comes back in 12 minutes
@@ -25,8 +33,8 @@ timed breaks end by themselves.
 
 ## Setup
 
-You need a Mac and admin rights (`sudo`). It has been tried on macOS 27.3 on
-Apple silicon; other versions may work but are untested.
+You need a Mac and admin rights (`sudo`). It has been tried on macOS 27.3
+and 26.7.3, on Apple silicon; other versions may work but are untested.
 
 1. Install SwiftBar:
 
