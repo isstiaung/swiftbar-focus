@@ -9,6 +9,8 @@
 #   focus add <domain>  add domain(s) to the blocklist (re-applies if on)
 #   focus remove <d>    remove domain(s) from the blocklist
 #   focus edit          open the blocklist in $EDITOR
+#   focus schedule      show the schedule; add one to set it: focus schedule Mon-Fri 9-18
+#                       (a comma between several), or 'none' to remove it
 #   focus config        open the settings (schedule, break lengths) in $EDITOR
 #
 # Blocklist: ~/.config/focus/blocklist    Settings: ~/.config/focus/config
@@ -155,6 +157,43 @@ load_config() {
       *) config_error "$n" "unknown setting" ;;
     esac
   done <<<"$text"
+}
+
+# Replaces the schedule lines in the settings and leaves every other line alone.
+# Takes "Mon-Fri 9-18", several windows with a comma between them, or "none".
+write_schedule() {
+  local tok days="" window new="" text
+  if [[ $* != [Nn]one ]]; then
+    set -f
+    for tok in $*; do
+      case "$tok" in
+        [0-9]*)   # the hours finish a window
+          window="$days ${tok%,}"; days=""
+          parse_schedule "$window" >/dev/null || die "can't read '$window': a schedule looks like Mon-Fri 9-18"
+          new="${new}schedule = $window"$'\n' ;;
+        *) days="$days$tok" ;;
+      esac
+    done
+    set +f
+    [ -n "$new" ] && [ -z "$days" ] || die "a schedule needs days and hours, like Mon-Fri 9-18"
+  fi
+  text="$new"
+  if [ -e "$CONFIG" ]; then
+    # new lines go where the old ones were, else under the example, else last
+    text="$(NEW="$new" awk '
+      /^[ \t]*schedule[ \t]*=/ { if (!at) at = n + 1; next }
+      { keep[++n] = $0 }
+      /^#[ \t]*schedule[ \t]*=/ { example = n + 1 }
+      END {
+        if (!at) at = example ? example : n + 1
+        for (i = 1; i <= n + 1; i++) {
+          if (i == at) printf "%s", ENVIRON["NEW"]
+          if (i <= n) print keep[i]
+        }
+      }' "$CONFIG")" || die "can't read the settings at $CONFIG"
+  fi
+  # written in place, so a settings file that is a link stays one
+  printf '%s\n' "$text" >"$CONFIG" || die "can't write the settings at $CONFIG"
 }
 
 # Which schedule window are we in? Prints "in:<start date>:<start minute>", or
@@ -324,7 +363,7 @@ tick() {
 
 cmd="${1:-status}"
 case "$cmd" in
-  add|remove) ;;
+  add|remove|schedule) ;;
   off) [ $# -le 2 ] || die "usage: focus off [duration]" ;;
   *) [ $# -le 1 ] || die "'focus $cmd' takes no arguments" ;;
 esac
@@ -422,8 +461,22 @@ case "$cmd" in
     echo "focus: settings OK${SCHEDULE_TEXT:+ — schedule $SCHEDULE_TEXT}"
     ;;
 
+  schedule)
+    shift
+    if [ $# -gt 0 ]; then
+      [ "$AS_ROOT" -eq 0 ] || die "run 'focus schedule' without sudo"
+      was="${SCHEDULE_TEXT:-none}"
+      write_schedule "$@"
+      CONFIG_ERRORS=""
+      load_config
+      echo "focus: schedule is now ${SCHEDULE_TEXT:-none} (was $was)"
+    else
+      echo "focus: schedule ${SCHEDULE_TEXT:-none}"
+    fi
+    ;;
+
   help|-h|--help)
-    sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
     ;;
 
   *)

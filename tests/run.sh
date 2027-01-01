@@ -169,6 +169,34 @@ done
 reset 'breaks = $(touch '"$T"'/pwned)'; focus tick
 check "settings are never executed" no "$([ -e "$T/pwned" ] && echo yes || echo no)"
 
+echo "# focus schedule"
+sched() { focus schedule "$@" 2>&1; }
+reset "$WORK"$'\n'"# my note"$'\n'"breaks = 10"
+check "shows the schedule" "focus: schedule Mon-Fri 09:00-18:00" "$(sched)"
+check "changes it and says what it was" "focus: schedule is now Mon-Thu 10-17 (was Mon-Fri 09:00-18:00)" "$(sched Mon-Thu 10-17)"
+check "leaves the other lines alone" "schedule = Mon-Thu 10-17|# my note|breaks = 10" "$(paste -sd'|' - <"$T/config")"
+sched "Mon-Fri 9-12:30, Mon, Wed 13:30-18:00" >/dev/null
+check "several windows" "schedule = Mon-Fri 9-12:30|schedule = Mon,Wed 13:30-18:00|# my note|breaks = 10" "$(paste -sd'|' - <"$T/config")"
+sched "$(get schedule)" >/dev/null
+check "takes back what it shows" "Mon-Fri 9-12:30, Mon,Wed 13:30-18:00" "$(get schedule)"
+cp "$T/config" "$T/before"
+for bad in "Mon-Fri" "9-18" "Foo 9-18" "Mon 9-25" "Mon 9-18 Tue" "Mon * 9-18" "off" "Mon 9-18 # x" '$(id) 9-18' "Mon 9-18, Tue 9-99"; do
+  sched "$bad" >/dev/null; check "refuses '$bad', settings untouched" "1 " "$? $(diff "$T/before" "$T/config")"
+done
+check "none removes it" "focus: schedule is now none (was Mon-Fri 9-12:30, Mon,Wed 13:30-18:00)" "$(sched none)"
+check "none leaves the other lines alone" "# my note|breaks = 10" "$(paste -sd'|' - <"$T/config")"
+check "shows that there is none" "focus: schedule none" "$(sched)"
+cp "$HERE/config.example" "$T/config"; sched Daily 9-18 >/dev/null
+check "goes under the example" "# schedule = Mon-Fri 09:00-18:00|schedule = Daily 9-18" "$(grep 'schedule = ' "$T/config" | paste -sd'|' -)"
+check "adds one line to the example settings" "1" "$(diff "$HERE/config.example" "$T/config" | grep -c '^[<>]')"
+rm "$T/config"; sched Mon 9-18 >/dev/null
+check "works without a settings file" "schedule = Mon 9-18" "$(cat "$T/config")"
+mv "$T/config" "$T/linked"; ln -s "$T/linked" "$T/config"; sched Tue 9-18 >/dev/null
+check "a linked settings file stays linked" "yes schedule = Tue 9-18" "$([ -L "$T/config" ] && echo yes) $(cat "$T/linked")"
+rm "$T/config"
+reset "$WORK"; ticks "2027-01-04 17:30" >/dev/null; sched Mon-Fri 9-17 >/dev/null
+check "the service follows the new hours" 0 "$(ticks "2027-01-04 17:31")"
+
 echo "# menu bar and Raycast"
 sed "s|/Library/PrivilegedHelperTools/focus|$T/focus|; s|/usr/bin/sudo|$T/bin/sudo|" "$HERE/swiftbar/focus.10s.sh" >"$T/plugin"
 printf '#!/bin/bash\nexec /bin/bash "%s/focus" "$@"\n' "$HERE" >"$T/focus"; chmod 755 "$T/focus"
@@ -187,6 +215,9 @@ check "icon countdown" "⏳ 45m" "$(plugin | head -1)"
 check "Raycast status" "⏳ On a break, re-blocks in 45m" "$(ray status)"
 ray break 7 >/dev/null; check "Raycast break with minutes" "7m" "$(get break_left)"
 echo "countdown = no" >>"$T/config"; check "countdown hidden" "⏳" "$(plugin | head -1)"
+check "Raycast schedule, left blank" "schedule Mon-Fri 09:00-18:00" "$(ray schedule "")"
+check "Raycast schedule" "schedule is now Mon-Fri 8-16 (was Mon-Fri 09:00-18:00)" "$(ray schedule "Mon-Fri 8-16")"
+ray schedule "whenever" >/dev/null; check "Raycast schedule reports a mistake" "1 Mon-Fri 8-16" "$? $(get schedule)"
 ray off >/dev/null; check "Raycast off" "🔓 OFF" "$(ray status)"
 echo "oops" >>"$T/config"; check "menu shows settings problems" 1 "$(plugin | grep -c '⚠️ Settings line 5')"
 rm "$T/focus"; check "menu says when focus is missing" "⚠️" "$(plugin | head -1)"
